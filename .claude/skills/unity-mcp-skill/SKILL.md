@@ -1,281 +1,115 @@
 ---
 name: unity-mcp-orchestrator
-description: Orchestrate Unity Editor via MCP (Model Context Protocol) tools and resources. Use when working with Unity projects through MCP for Unity - creating/modifying GameObjects, editing scripts, managing scenes, running tests, or any Unity Editor automation. Provides best practices, tool schemas, and workflow patterns for effective Unity-MCP integration.
+description: Operate the Unity Editor through the MCP for Unity server (CoplayDev unity-mcp, tools like manage_gameobject / manage_scene / create_script / batch_execute / manage_camera, resources mcpforunity://...). Use when creating or modifying GameObjects, components, C# scripts, scenes, prefabs, materials, UI, cameras, packages or tests in a Unity project via MCP, or when automating the Unity Editor.
 ---
 
-# Unity-MCP Operator Guide
+# MCP for Unity: operator guide
 
-This skill helps you effectively use the Unity Editor with MCP tools and resources.
+Verified against `mcpforunityserver` 9.7.1 and package `com.coplaydev.unity-mcp` 9.7.1 (the versions installed on this machine). Upstream moves fast; if a call fails with "Unknown action", trust the error's list of valid actions and the live tool schema over this file.
 
-## Template Notice
+## Tool groups: only `core` is visible by default
 
-Examples in `references/workflows.md` and `references/tools-reference.md` are reusable templates. They may be inaccurate across Unity versions, package setups (UGUI/TMP/Input System), and project-specific conventions. Please check console, compilation errors, or use screenshot after implementation.
-
-Before applying a template:
-- Validate targets/components first via resources and `find_gameobjects`.
-- Treat names, enum values, and property payloads as placeholders to adapt.
-
-## Quick Start: Resource-First Workflow
-
-**Always read relevant resources before using tools.** This prevents errors and provides the necessary context.
-
-```
-1. Check editor state     → mcpforunity://editor/state
-2. Understand the scene   → mcpforunity://scene/gameobject-api
-3. Find what you need     → find_gameobjects or resources
-4. Take action            → tools (manage_gameobject, create_script, script_apply_edits, apply_text_edits, validate_script, delete_script, get_sha, etc.)
-5. Verify results         → read_console, manage_camera(action="screenshot"), resources
-```
-
-## Critical Best Practices
-
-### 1. After Writing/Editing Scripts: Wait for Compilation and Check Console
+If a tool you need is missing from the tool list, enable its group first:
 
 ```python
-# After create_script or script_apply_edits:
-# Both tools already trigger AssetDatabase.ImportAsset + RequestScriptCompilation automatically.
-# No need to call refresh_unity — just wait for compilation to finish, then check console.
-
-# 1. Poll editor state until compilation completes
-# Read mcpforunity://editor/state → wait until is_compiling == false
-
-# 2. Check for compilation errors
-read_console(types=["error"], count=10, include_stacktrace=True)
+manage_tools(action="list_groups")
+manage_tools(action="activate", group="testing")   # then the tools appear
 ```
 
-**Why:** Unity must compile scripts before they're usable. `create_script` and `script_apply_edits` already trigger import and compilation automatically — calling `refresh_unity` afterward is redundant.
+| Group | Tools |
+|---|---|
+| core (default on) | manage_scene, find_gameobjects, manage_gameobject, manage_components, manage_asset, manage_prefabs, manage_material, manage_editor, execute_menu_item, read_console, refresh_unity, batch_execute, find_in_file, manage_camera, manage_graphics, manage_packages, manage_physics, manage_build |
+| always visible | create_script, script_apply_edits, apply_text_edits, validate_script, get_sha, delete_script, manage_script, set_active_instance, execute_custom_tool, manage_tools |
+| testing | run_tests, get_test_job |
+| ui | manage_ui (UI Toolkit: UXML/USS/UIDocument) |
+| docs | unity_reflect, unity_docs |
+| vfx | manage_vfx, manage_shader, manage_texture |
+| animation | manage_animation |
+| probuilder | manage_probuilder (needs com.unity.probuilder) |
+| profiling | manage_profiler |
+| scripting_ext | manage_scriptable_object, execute_code (arbitrary C#, not sandboxed) |
 
-### 2. Use `batch_execute` for Multiple Operations
+## Core loop
 
-```python
-# 10-100x faster than sequential calls
-batch_execute(
-    commands=[
-        {"tool": "manage_gameobject", "params": {"action": "create", "name": "Cube1", "primitive_type": "Cube"}},
-        {"tool": "manage_gameobject", "params": {"action": "create", "name": "Cube2", "primitive_type": "Cube"}},
-        {"tool": "manage_gameobject", "params": {"action": "create", "name": "Cube3", "primitive_type": "Cube"}}
-    ],
-    parallel=True  # Hint only: Unity may still execute sequentially
-)
-```
+1. Read `mcpforunity://editor/state`. Proceed only when `advice.ready_for_tools` is true; otherwise wait `advice.recommended_retry_after_ms` (compilation/domain reload in progress: see `compilation.is_compiling`, `advice.blocking_reasons`).
+2. Read `mcpforunity://project/info` before UI, input or shader work (`renderPipeline`, `activeInputHandler`, `packages.ugui/textmeshpro/inputsystem`).
+3. Find targets with `find_gameobjects` (returns `instanceIDs` + `nextCursor`), then read details from `mcpforunity://scene/gameobject/{id}` or `.../components`.
+4. Act. Use `batch_execute` for more than one or two mutations.
+5. Verify: `read_console(types=["error"], include_stacktrace=True)` and a screenshot.
 
-**Max 25 commands per batch by default (configurable in Unity MCP Tools window, max 100).** Use `fail_fast=True` for dependent operations.
+## Scripts
 
-**Tip:** Also use `batch_execute` for discovery — batch multiple `find_gameobjects` calls instead of calling them one at a time:
+- `create_script` and `script_apply_edits` import and request compilation themselves; no `refresh_unity` needed. Wait for `editor/state` to be ready, then check the console before attaching the new component.
+- Prefer `script_apply_edits` (structured) over `apply_text_edits` (line/col ranges). Canonical edit keys: `op` (`replace_method`, `insert_method`, `delete_method`, `anchor_insert`, `anchor_replace`, `anchor_delete`, `regex_replace`, `prepend`, `append`), `className`, `methodName`, `replacement`, `position` (`start|end|before|after`), `afterMethodName`/`beforeMethodName`, `anchor` (regex), `text`.
+- `manage_script` only has `create | read | delete`; there is no `update`. Overwrite with `apply_text_edits` or edits.
+- For range edits pass `precondition_sha256` from `get_sha`. A `stale_file` error means the file changed: re-read, recompute, retry.
+- Script URIs: `Assets/...`, `mcpforunity://path/Assets/...`, or `file://...`.
+
+## batch_execute
+
 ```python
 batch_execute(commands=[
-    {"tool": "find_gameobjects", "params": {"search_term": "Camera", "search_method": "by_component"}},
-    {"tool": "find_gameobjects", "params": {"search_term": "Player", "search_method": "by_tag"}},
-    {"tool": "find_gameobjects", "params": {"search_term": "GameManager", "search_method": "by_name"}}
-])
+    {"tool": "manage_gameobject", "params": {"action": "create", "name": "A", "primitive_type": "Cube"}},
+    {"tool": "manage_components", "params": {"action": "add", "target": "A", "component_type": "Rigidbody"}},
+], fail_fast=True)
 ```
 
-### 3. Use Screenshots to Verify Visual Results
+- Default limit 25 commands per batch (editor setting, hard max 100). Not transactional: earlier commands are not rolled back.
+- `parallel=True` is only a hint. Use `fail_fast=True` when later commands depend on earlier ones.
+- Batch discovery too (several `find_gameobjects` in one call).
+
+## Screenshots (manage_camera)
 
 ```python
-# Basic screenshot (saves to Assets/, returns file path only)
-manage_camera(action="screenshot")
-
-# Inline screenshot (returns base64 PNG directly to the AI)
-manage_camera(action="screenshot", include_image=True)
-
-# Use a specific camera and cap resolution for smaller payloads
-manage_camera(action="screenshot", camera="MainCamera", include_image=True, max_resolution=512)
-
-# Batch surround: captures front/back/left/right/top/bird_eye around the scene
-manage_camera(action="screenshot", batch="surround", max_resolution=256)
-
-# Batch surround centered on a specific object
-manage_camera(action="screenshot", batch="surround", view_target="Player", max_resolution=256)
-
-# Positioned screenshot: place a temp camera and capture in one call
-manage_camera(action="screenshot", view_target="Player", view_position=[0, 10, -10], max_resolution=512)
-
-# Scene View screenshot: capture what the developer sees in the editor
-manage_camera(action="screenshot", capture_source="scene_view", include_image=True)
-
-# Scene View framed on a specific object
+manage_camera(action="screenshot", include_image=True, max_resolution=512)          # inline PNG
+manage_camera(action="screenshot", batch="surround", view_target="Player", max_resolution=256)  # 6-angle sheet
+manage_camera(action="screenshot", batch="orbit", view_target="Player", orbit_angles=8)
+manage_camera(action="screenshot", view_target="Player", view_position=[0, 10, -10], include_image=True)
 manage_camera(action="screenshot", capture_source="scene_view", view_target="Canvas", include_image=True)
 ```
 
-**Best practices for AI scene understanding:**
-- Use `include_image=True` when you need to *see* the scene, not just save a file.
-- Use `batch="surround"` for a comprehensive overview (6 angles, one command).
-- Use `view_target`/`view_position` to capture from a specific viewpoint without needing a scene camera.
-- Use `capture_source="scene_view"` to see the editor viewport (gizmos, wireframes, grid).
-- Keep `max_resolution` at 256–512 to balance quality vs. token cost.
+- Screenshots live in `manage_camera`, not `manage_scene`.
+- Omitting `camera` uses ScreenCapture and includes Screen Space - Overlay UI; passing `camera=` renders that camera and excludes overlay canvases.
+- Default `max_resolution` is 640; 256 to 512 keeps token cost down. Files default to `Assets/Screenshots` (`output_folder` overrides).
+- `scene_view` does not support `batch`, `view_position`/`view_rotation`, `camera` or `screenshot_super_size` > 1.
+
+## Parameter conventions
+
+- Vectors: `[x, y, z]` or the JSON string `"[x, y, z]"`. Booleans also accept `"true"`.
+- Colors: `[r, g, b, a]` in 0-1 or 0-255; the server normalizes.
+- Targets: name, hierarchy path or instance ID, with `search_method` (`by_id`, `by_name`, `by_path`, ...). Instance IDs are the most reliable.
+- Object-reference properties in `manage_components.set_property`: `{"instanceID": n}`, `{"guid": "..."}`, `{"path": "Assets/..."}`, `{"name": "SceneObject"}` (optionally with `"component": "Button"`), or shorthands: an int (instance ID), `"Assets/..."` (asset path), a plain name.
+- Prefab instances: `manage_gameobject(action="create", prefab_path="Assets/Prefabs/Enemy.prefab")`; a bare prefab name is looked up with `AssetDatabase.FindAssets`. Prefab stage open/save/close is in `manage_prefabs`, not `manage_editor`.
+
+## Pagination
+
+`manage_scene(action="get_hierarchy", page_size=50, cursor=0)` returns `data.items` and `data.next_cursor` (a string, or null on the last page). `find_gameobjects` returns `instanceIDs` and `nextCursor`. Keep passing the cursor until it is null.
+
+## Tests (enable `testing` first)
 
 ```python
-# Agentic camera loop: point, shoot, analyze
-manage_gameobject(action="look_at", target="MainCamera", look_at_target="Player")
-manage_camera(action="screenshot", camera="MainCamera", include_image=True, max_resolution=512)
-# → Analyze image, decide next action
-
-# Multi-view screenshot (6-angle contact sheet)
-manage_camera(action="screenshot_multiview", max_resolution=480)
-
-# Scene View for editor-level inspection (shows gizmos, debug overlays, etc.)
-manage_camera(action="screenshot", capture_source="scene_view", view_target="Player", include_image=True)
+job = run_tests(mode="EditMode", test_names=["MyTests.TestA"])      # returns job_id immediately
+get_test_job(job_id=job["job_id"], wait_timeout=60, include_failed_tests=True)
 ```
 
-### 4. Check Console After Major Changes
+Test lists: `mcpforunity://tests` and `mcpforunity://tests/{EditMode|PlayMode}`.
 
-```python
-read_console(
-    action="get",
-    types=["error", "warning"],  # Focus on problems
-    count=10,
-    format="detailed"
-)
-```
+## Multiple editors
 
-### 5. Always Check `editor_state` Before Complex Operations
+Read `mcpforunity://instances`, then `set_active_instance(instance="Name@hash")` (a hash prefix also works). Calls that silently hit the wrong project usually mean the wrong active instance.
 
-```python
-# Read mcpforunity://editor/state to check:
-# - is_compiling: Wait if true
-# - is_domain_reload_pending: Wait if true  
-# - ready_for_tools: Only proceed if true
-# - blocking_reasons: Why tools might fail
-```
+## Error recovery
 
-## Parameter Type Conventions
+| Symptom | Action |
+|---|---|
+| Busy / not ready | Poll `editor/state` until `advice.ready_for_tools` |
+| `stale_file` | `get_sha`, re-read, retry the edit |
+| Connection drops after a script change | Domain reload; wait a few seconds and retry |
+| Compile errors block tools | `read_console(types=["error"])`, fix the script, wait for ready |
+| Tool not found | `manage_tools(action="activate", group=...)` |
 
-These are common patterns, not strict guarantees. `manage_components.set_property` payload shapes can vary by component/property; if a template fails, inspect the component resource payload and adjust.
+## Reference
 
-### Vectors (position, rotation, scale, color)
-```python
-# Both forms accepted:
-position=[1.0, 2.0, 3.0]        # List
-position="[1.0, 2.0, 3.0]"     # JSON string
-```
+[references/tools-reference.md](references/tools-reference.md): every tool's actions and key parameters, all resource URIs, and uGUI/Canvas recipes (RectTransform sizing, EventSystem module choice, Slider/InputField/Toggle reference wiring).
 
-### Booleans
-```python
-# Both forms accepted:
-include_inactive=True           # Boolean
-include_inactive="true"         # String
-```
-
-### Colors
-```python
-# Auto-detected format:
-color=[255, 0, 0, 255]         # 0-255 range
-color=[1.0, 0.0, 0.0, 1.0]    # 0.0-1.0 normalized (auto-converted)
-```
-
-### Paths
-```python
-# Assets-relative (default):
-path="Assets/Scripts/MyScript.cs"
-
-# URI forms:
-uri="mcpforunity://path/Assets/Scripts/MyScript.cs"
-uri="file:///full/path/to/file.cs"
-```
-
-## Core Tool Categories
-
-| Category | Key Tools | Use For |
-|----------|-----------|---------|
-| **Scene** | `manage_scene`, `find_gameobjects` | Scene operations, finding objects. Multi-scene editing (additive load, close, set active, move GO between scenes), scene templates (`3d_basic`, `2d_basic`, `empty`, `default`), scene validation with `auto_repair`. For build settings, use `manage_build(action="scenes")`. |
-| **Objects** | `manage_gameobject`, `manage_components` | Creating/modifying GameObjects |
-| **Scripts** | `create_script`, `script_apply_edits`, `validate_script` | C# code management (auto-refreshes on create/edit) |
-| **Assets** | `manage_asset`, `manage_prefabs` | Asset operations. **Prefab instantiation** is done via `manage_gameobject(action="create", prefab_path="...")`, not `manage_prefabs`. |
-| **Editor** | `manage_editor`, `execute_menu_item`, `read_console` | Editor control, package deployment (`deploy_package`/`restore_package`), undo/redo (`undo`/`redo` actions) |
-| **Testing** | `run_tests`, `get_test_job` | Unity Test Framework |
-| **Batch** | `batch_execute` | Parallel/bulk operations |
-| **Camera** | `manage_camera` | Camera management (Unity Camera + Cinemachine). **Tier 1** (always available): create, target, lens, priority, list, screenshot. **Tier 2** (requires `com.unity.cinemachine`): brain, body/aim/noise pipeline, extensions, blending, force/release. 7 presets: follow, third_person, freelook, dolly, static, top_down, side_scroller. Resource: `mcpforunity://scene/cameras`. Use `ping` to check Cinemachine availability. See [tools-reference.md](references/tools-reference.md#camera-tools). |
-| **Graphics** | `manage_graphics` | Rendering and post-processing management. 33 actions across 5 groups: **Volume** (create/configure volumes and effects, URP/HDRP), **Bake** (lightmaps, light probes, reflection probes, Edit mode only), **Stats** (draw calls, batches, memory), **Pipeline** (quality levels, pipeline settings), **Features** (URP renderer features: add, remove, toggle, reorder). Resources: `mcpforunity://scene/volumes`, `mcpforunity://rendering/stats`, `mcpforunity://pipeline/renderer-features`. Use `ping` to check pipeline status. See [tools-reference.md](references/tools-reference.md#graphics-tools). |
-| **Packages** | `manage_packages` | Install, remove, search, and manage Unity packages and scoped registries. Query actions: list installed, search registry, get info, ping, poll status. Mutating actions: add/remove packages, embed for editing, add/remove scoped registries, force resolve. Validates identifiers, warns on git URLs, checks dependents before removal (`force=true` to override). See [tools-reference.md](references/tools-reference.md#package-tools). |
-| **ProBuilder** | `manage_probuilder` | 3D modeling, mesh editing, complex geometry. **When `com.unity.probuilder` is installed, prefer ProBuilder shapes over primitive GameObjects** for editable geometry, multi-material faces, or complex shapes. Supports 12 shape types, face/edge/vertex editing, smoothing, and per-face materials. See [ProBuilder Guide](references/probuilder-guide.md). |
-| **UI** | `manage_ui`, `batch_execute` with `manage_gameobject` + `manage_components` | **UI Toolkit**: Use `manage_ui` to create UXML/USS files, attach UIDocument, inspect visual trees. **uGUI (Canvas)**: Use `batch_execute` for Canvas, Panel, Button, Text, Slider, Toggle, Input Field. **Read `mcpforunity://project/info` first** to detect uGUI/TMP/Input System/UI Toolkit availability. (see [UI workflows](references/workflows.md#ui-creation-workflows)) |
-| **Docs** | `unity_reflect`, `unity_docs` | API verification and documentation lookup. **`unity_reflect`** inspects live C# APIs via reflection (requires Unity connection): `search` types across assemblies, `get_type` for member summary, `get_member` for full signatures. **`unity_docs`** fetches official docs from docs.unity3d.com (no Unity connection needed): `get_doc` (ScriptReference), `get_manual` (Manual pages), `get_package_doc` (package docs), `lookup` (parallel search all sources + project assets). **Trust hierarchy: reflection > project assets > docs.** Workflow: `unity_reflect` search -> get_type -> get_member -> `unity_docs` lookup. See [tools-reference.md](references/tools-reference.md#docs-tools). |
-
-## Common Workflows
-
-### Creating a New Script and Using It
-
-```python
-# 1. Create the script (automatically triggers import + compilation)
-create_script(
-    path="Assets/Scripts/PlayerController.cs",
-    contents="using UnityEngine;\n\npublic class PlayerController : MonoBehaviour\n{\n    void Update() { }\n}"
-)
-
-# 2. Wait for compilation to finish
-# Read mcpforunity://editor/state → wait until is_compiling == false
-
-# 3. Check for compilation errors
-read_console(types=["error"], count=10)
-
-# 4. Only then attach to GameObject
-manage_gameobject(action="modify", target="Player", components_to_add=["PlayerController"])
-```
-
-### Finding and Modifying GameObjects
-
-```python
-# 1. Find by name/tag/component (returns IDs only)
-result = find_gameobjects(search_term="Enemy", search_method="by_tag", page_size=50)
-
-# 2. Get full data via resource
-# mcpforunity://scene/gameobject/{instance_id}
-
-# 3. Modify using the ID
-manage_gameobject(action="modify", target=instance_id, position=[10, 0, 0])
-```
-
-### Running and Monitoring Tests
-
-```python
-# 1. Start test run (async)
-result = run_tests(mode="EditMode", test_names=["MyTests.TestSomething"])
-job_id = result["job_id"]
-
-# 2. Poll for completion
-result = get_test_job(job_id=job_id, wait_timeout=60, include_failed_tests=True)
-```
-
-## Pagination Pattern
-
-Large queries return paginated results. Always follow `next_cursor`:
-
-```python
-cursor = 0
-all_items = []
-while True:
-    result = manage_scene(action="get_hierarchy", page_size=50, cursor=cursor)
-    all_items.extend(result["data"]["items"])
-    if not result["data"].get("next_cursor"):
-        break
-    cursor = result["data"]["next_cursor"]
-```
-
-## Multi-Instance Workflow
-
-When multiple Unity Editors are running:
-
-```python
-# 1. List instances via resource: mcpforunity://instances
-# 2. Set active instance
-set_active_instance(instance="MyProject@abc123")
-# 3. All subsequent calls route to that instance
-```
-
-## Error Recovery
-
-| Symptom | Cause | Solution |
-|---------|-------|----------|
-| Tools return "busy" | Compilation in progress | Wait, check `editor_state` |
-| "stale_file" error | File changed since SHA | Re-fetch SHA with `get_sha`, retry |
-| Connection lost | Domain reload | Wait ~5s, reconnect |
-| Commands fail silently | Wrong instance | Check `set_active_instance` |
-
-## Reference Files
-
-For detailed schemas and examples:
-
-- **[tools-reference.md](references/tools-reference.md)**: Complete tool documentation with all parameters
-- **[resources-reference.md](references/resources-reference.md)**: All available resources and their data
-- **[workflows.md](references/workflows.md)**: Extended workflow examples and patterns
+Note: this folder carries `.unity-mcp-skill-sync`; running "Unity MCP Skill Install (Sync)" in the Unity editor mirrors upstream and overwrites these files.
