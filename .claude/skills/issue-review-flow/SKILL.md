@@ -22,7 +22,7 @@ Phase 5 main へマージ（PR は自動クローズ）+ 後片付け
 | 項目 | 決定 |
 |------|------|
 | 問題発見時 | **自動修正して続行**（ブランチ上で修正 → コミット → push → 再検証） |
-| マージ方法 | `gh pr merge --merge --delete-branch`（マージコミット + リモートブランチ削除） |
+| マージ方法 | `gh pr merge --merge --delete-branch`（マージコミット + リモート/ローカルブランチ削除） |
 | GitHub 操作 | `gh` CLI を使う（GitHub MCP は接続できない場合があるため） |
 | マージ前 | **ユーザの手動確認 OK なしに絶対マージしない** |
 | PR 本文の編集 | `gh pr edit` は旧 Projects 廃止の GraphQL エラーで失敗することがある → `gh api -X PATCH repos/<owner>/<repo>/pulls/<PR> -f body=...` を使う。本文に `Closes #N` を書くとマージ時にクローズされるので、意図しない番号に付けない |
@@ -198,6 +198,7 @@ gh pr view <PR> --json state,mergedAt
 gh issue view <N> --json state
 ```
 
+- worktree で作業している場合、base は本体側でチェックアウト済みのため `git checkout <base>` は失敗する。worktree 内では checkout せず、本体側で `git pull --ff-only` する（worktree の削除はユーザに確認）
 - `gh pr merge` が失敗（保護ルール・レビュー必須・コンフリクト等）したら、勝手に `--admin` を付けずエラー内容を報告して指示を仰ぐ
 - PR 本文に `Closes #N` が無く Issue が OPEN のままなら、Issue をクローズするか確認する
 - 開発サーバは main 上で動き続ける。止めるかどうかは報告時に一言添える
