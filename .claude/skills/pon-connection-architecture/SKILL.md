@@ -1,382 +1,44 @@
 ---
 name: pon-connection-architecture
-description: This skill should be used when implementing PON module connections, adding new PON modules, debugging data flow between PONs, or discussing PON integration architecture. Provides architectural guidance for connecting DB PON, UI PON, MD PON, Test PON, and System PON modules.
-version: 1.0.0
+description: PON!（~/pon/manual-pon）の PON 間データ連携（PonDataContext / PonDataTypes の出力エンベロープ / useEffect 自動トリガー）を変更・デバッグするとき、または新しい PON モジュールを追加・接続するときに使う。DB/UI/MD/Test/System PON! の読み書きキーと既知の不整合を記載。
 ---
 
-# PON Connection Architecture
+# PON 接続アーキテクチャ（PonDataContext）
 
-このスキルは、PON!プラットフォームにおける各PONモジュール間の接続アーキテクチャを定義します。
+対象は `~/pon/manual-pon/src`（React 18 + PrimeReact + Webpack）。ディレクトリ構成は `~/pon/CLAUDE.md` を参照。
+Auto PON / Orchestrator / MD・System PON / E2E は `complete-pon-integration` スキル。
 
-## 概要
+**注意**: `contexts/`, `components/AutoPonExecutor.jsx`, `components/PonFlowVisualizer.jsx`, `e2e/`, `playwright.config.js` は git 未追跡（2026-12 時点）。消さないこと・必要ならコミットを提案。
 
-PON!は以下のモジュールで構成されます：
-- **DB PON!**: データモデル設計
-- **UI PON!**: UI画面生成
-- **MD PON!**: 仕様書生成
-- **Test PON!**: テストコード生成
-- **System PON!**: 本番コード統合
+## 正となるファイル（コードを読むこと。ここに写さない）
 
-これらのモジュールは**完全自動**のデータフローで接続されます。
+- `contexts/PonDataContext.jsx` — `usePonData()` が返す: `ponData`, `setPonData`, `updatePonData(key, value)`, `savePonData(partialObj)`, `clearPonData()`, `updateExecutionStatus(ponKey, status, error?)`。state は LocalStorage `pon-data` に自動保存/復元
+- `types/PonDataTypes.js` — `PON_TYPES`（`DB_PON` … `SYSTEM_PON`）、`createPonOutput(ponType, data, error?)`、`validatePonOutput(output, expectedType)`、各 PON の data 形状（`DBPonDataType` など）
+- `components/App.jsx` — `<PonDataProvider>` でタブ全体を包む。タブ: Auto PON / 手動PON / DB PON / UI PON / MD PON / UT/IT PON / System PON / テンプレート / ヘルプ
 
-## アーキテクチャ原則
+## Context キーと読み書き
 
-### 1. データ管理方式
+| キー | 書き込み | 読み取り |
+|---|---|---|
+| `dataModel` | DBPon（`createPonOutput` 済み）、AutoPonExecutor | UIPon, MDPon, SmartTestPon, SystemPon, Visualizer |
+| `uiScreens` | UIPon（DEBUG_MODE 分岐のみ）、AutoPonExecutor | MDPon, SmartTestPon, SystemPon, Visualizer |
+| `specification` | MDPon、AutoPonExecutor | Visualizer |
+| `testCases` | AutoPonExecutor のみ（SmartTestPon は読むだけ） | Visualizer |
+| `generatedCode` | SystemPon、AutoPonExecutor | Visualizer |
+| `executionStatus` / `errors` | `updateExecutionStatus`（Orchestrator 経由） | — |
 
-**採用: Context API（グローバル状態管理）**
+出力は `{ meta: { ponType, version, generatedAt, projectId, success, error? }, data }`。下流は必ず `validatePonOutput(x, PON_TYPES.Y).valid` で判定し、`x.data.*` を読む。`projectId` は LocalStorage `manual_pon_current_project`。
 
-```javascript
-// contexts/PonDataContext.jsx
-const PonDataContext = createContext();
+## 自動トリガー
 
-export const PonDataProvider = ({ children }) => {
-  const [ponData, setPonData] = useState({
-    dataModel: null,      // DB PON!の出力
-    uiScreens: [],        // UI PON!の出力
-    specification: null,  // MD PON!の出力
-    testCode: null,       // Test PON!の出力
-    systemCode: null      // System PON!の出力
-  });
+各 PON が `useEffect` で上流キーを監視し、`valid && !自分のキー && !triggeredフラグ` のとき生成する（UIPon: dataModel → uiScreens、MDPon / SmartTestPon: dataModel + uiScreens）。フラグを忘れると無限生成になる。
 
-  return (
-    <PonDataContext.Provider value={{ ponData, setPonData }}>
-      {children}
-    </PonDataContext.Provider>
-  );
-};
-```
+## 既知の不整合（触る前に確認）
 
-**理由**:
-- ✅ 全PONからアクセス可能
-- ✅ データの一元管理
-- ✅ 自動伝播が容易
-- ✅ LocalStorageとの併用可能（永続化）
+1. **AutoPonExecutor は `createPonOutput` で包まずに `savePonData({ dataModel })` 等を保存**（Gemini 応答の生 JSON / 文字列）。そのため `validatePonOutput` を使う Visualizer・MDPon・SystemPon は Auto 実行結果を「未実行」と判定しうる
+2. **UIPon は `const DEBUG_MODE = true` がハードコード**。Context への `uiScreens` 保存は DEBUG 分岐（固定サンプル画面）のみで、通常生成パスは Context に書かない
+3. Test PON のタブ名は「UT/IT PON」、コンポーネントは `test-pon/src/components/SmartTestPon.jsx`
 
-### 2. データフロー方式
+## 新しい PON を追加するとき
 
-**採用: 完全自動フロー**
-
-```
-DB PON!でデータモデル生成完了
-  ↓ 自動的に
-UI PON!が起動して画面生成開始
-  ↓ 自動的に
-MD PON!が仕様書生成開始
-  ↓ 自動的に
-Test PON!がテスト生成開始
-  ↓ 自動的に
-System PON!が本番コード生成開始
-```
-
-**実装パターン**:
-```javascript
-// UI PON! の例
-useEffect(() => {
-  if (ponData.dataModel && !ponData.uiScreens.length) {
-    // データモデルが利用可能 & UI画面未生成
-    // → 自動的に画面生成開始
-    generateScreens(ponData.dataModel);
-  }
-}, [ponData.dataModel]);
-```
-
-### 3. データ形式の統一
-
-**採用: PON共通データ形式**
-
-```javascript
-// types/PonDataTypes.js
-
-/**
- * 全PONが出力するデータの共通フォーマット
- */
-export const createPonOutput = (ponType, data) => ({
-  meta: {
-    ponType: ponType,        // 'DB_PON' | 'UI_PON' | 'MD_PON' | 'TEST_PON' | 'SYSTEM_PON'
-    version: '1.0.0',
-    generatedAt: new Date().toISOString(),
-    projectId: getCurrentProjectId(),
-  },
-  data: data
-});
-
-/**
- * DB PON!の出力形式
- */
-export const DBPonOutput = {
-  meta: { ponType: 'DB_PON', ... },
-  data: {
-    tables: [
-      {
-        id: string,
-        name: string,
-        displayName: string,
-        columns: [...],
-        indexes: [...]
-      }
-    ],
-    relations: [
-      {
-        id: string,
-        fromTable: string,
-        toTable: string,
-        type: '1:1' | '1:N' | 'N:N',
-        foreignKey: string
-      }
-    ]
-  }
-};
-
-/**
- * UI PON!の出力形式
- */
-export const UIPonOutput = {
-  meta: { ponType: 'UI_PON', ... },
-  data: {
-    screens: [
-      {
-        id: string,
-        name: string,
-        type: 'list' | 'detail' | 'form',
-        dataSource: string,  // テーブル名
-        reactCode: string,
-        components: [...]
-      }
-    ]
-  }
-};
-
-/**
- * MD PON!の出力形式
- */
-export const MDPonOutput = {
-  meta: { ponType: 'MD_PON', ... },
-  data: {
-    markdown: string,  // 生成された仕様書（Markdown形式）
-    sections: {
-      overview: string,
-      screens: string,
-      dataModel: string,
-      apiSpec: string
-    }
-  }
-};
-
-/**
- * Test PON!の出力形式
- */
-export const TestPonOutput = {
-  meta: { ponType: 'TEST_PON', ... },
-  data: {
-    unitTests: string,      // Jestテストコード
-    integrationTests: string, // Playwrightテストコード
-    testCases: [
-      {
-        id: string,
-        type: 'unit' | 'integration',
-        target: string,
-        description: string
-      }
-    ]
-  }
-};
-
-/**
- * System PON!の出力形式
- */
-export const SystemPonOutput = {
-  meta: { ponType: 'SYSTEM_PON', ... },
-  data: {
-    files: [
-      {
-        path: string,
-        content: string,
-        type: 'component' | 'service' | 'schema' | 'config'
-      }
-    ],
-    structure: {
-      frontend: [...],
-      backend: [...],
-      tests: [...]
-    }
-  }
-};
-```
-
-### 4. エラーハンドリング
-
-**採用: 次のPONを起動させない**
-
-```javascript
-// 各PONの実装パターン
-const UIPon = () => {
-  const { ponData } = usePonData();
-
-  // データモデルが存在しない場合
-  if (!ponData.dataModel) {
-    return (
-      <Message
-        severity="warn"
-        text="DB PON!でデータモデルを生成してください"
-      />
-    );
-  }
-
-  // エラーがある場合
-  if (ponData.dataModel.meta.error) {
-    return (
-      <Message
-        severity="error"
-        text={`DB PON!でエラーが発生しました: ${ponData.dataModel.meta.error}`}
-      />
-    );
-  }
-
-  // 正常時のみ処理を継続
-  return <div>...</div>;
-};
-```
-
-**エラー情報の付与**:
-```javascript
-// エラーが発生した場合
-const errorOutput = createPonOutput('DB_PON', {
-  tables: [],
-  relations: []
-});
-errorOutput.meta.error = 'LLM APIが応答しませんでした';
-errorOutput.meta.success = false;
-
-setPonData({ ...ponData, dataModel: errorOutput });
-```
-
-### 5. Claude Codeによる自動実装
-
-**目的**: SKILLを読んで、Claude Codeが接続コードを自動生成できる
-
-**実装手順**:
-
-1. **Context設定**
-```javascript
-// App.jsx のルートに追加
-import { PonDataProvider } from './contexts/PonDataContext';
-
-const App = () => (
-  <PonDataProvider>
-    <TabView>
-      <TabPanel header="DB PON"><DBPon /></TabPanel>
-      <TabPanel header="UI PON"><UIPon /></TabPanel>
-      <TabPanel header="MD PON"><MDPon /></TabPanel>
-      <TabPanel header="Test PON"><TestPon /></TabPanel>
-      <TabPanel header="System PON"><SystemPon /></TabPanel>
-    </TabView>
-  </PonDataProvider>
-);
-```
-
-2. **各PONでContext使用**
-```javascript
-// DB PON!の例
-import { usePonData } from '../contexts/PonDataContext';
-import { createPonOutput } from '../types/PonDataTypes';
-
-const DBPon = () => {
-  const { ponData, setPonData } = usePonData();
-
-  const handleGenerate = async (input) => {
-    const dataModel = await generateDataModel(input);
-
-    const output = createPonOutput('DB_PON', {
-      tables: dataModel.tables,
-      relations: dataModel.relations
-    });
-
-    setPonData({ ...ponData, dataModel: output });
-  };
-
-  return <div>...</div>;
-};
-```
-
-3. **自動トリガー実装**
-```javascript
-// UI PON!の例
-const UIPon = () => {
-  const { ponData, setPonData } = usePonData();
-  const [generated, setGenerated] = useState(false);
-
-  useEffect(() => {
-    if (ponData.dataModel && !generated && !ponData.uiScreens.length) {
-      // 自動生成開始
-      generateScreens(ponData.dataModel).then(screens => {
-        const output = createPonOutput('UI_PON', { screens });
-        setPonData({ ...ponData, uiScreens: output });
-        setGenerated(true);
-      });
-    }
-  }, [ponData.dataModel, generated]);
-
-  return <div>...</div>;
-};
-```
-
-## 接続フロー図
-
-```mermaid
-graph TD
-    A[ユーザー入力] --> B[DB PON!]
-    B --> |dataModel| C[Context]
-    C --> D[UI PON!]
-    D --> |uiScreens| C
-    C --> E[MD PON!]
-    E --> |specification| C
-    C --> F[Test PON!]
-    F --> |testCode| C
-    C --> G[System PON!]
-    G --> |systemCode| H[生成完了]
-
-    B -.->|エラー| I[エラー表示]
-    I -.-> J[次のPON起動しない]
-```
-
-## データ永続化
-
-Context APIは揮発性のため、LocalStorageと併用:
-
-```javascript
-// contexts/PonDataContext.jsx
-const PonDataProvider = ({ children }) => {
-  const [ponData, setPonData] = useState(() => {
-    // 起動時にLocalStorageから復元
-    const saved = localStorage.getItem('pon-data');
-    return saved ? JSON.parse(saved) : initialState;
-  });
-
-  useEffect(() => {
-    // データ変更時にLocalStorageに保存
-    localStorage.setItem('pon-data', JSON.stringify(ponData));
-  }, [ponData]);
-
-  return <PonDataContext.Provider value={{ ponData, setPonData }}>
-    {children}
-  </PonDataContext.Provider>;
-};
-```
-
-## チェックリスト
-
-新しいPONを追加する時、以下を確認:
-
-- [ ] `PonDataTypes.js`に出力形式を定義
-- [ ] `createPonOutput()`でデータをラップ
-- [ ] `usePonData()`でContextにアクセス
-- [ ] 前のPONのデータが存在しない場合のエラーハンドリング
-- [ ] `useEffect`で前のPONのデータを監視して自動生成
-- [ ] 生成完了時に`setPonData()`で結果を保存
-
-## 参照ファイル
-
-- `src/contexts/PonDataContext.jsx` - Context定義
-- `src/types/PonDataTypes.js` - データ型定義
-- `src/components/App.jsx` - ルート設定
-- 各PONの実装: `src/{pon-name}/src/components/`
+`PonDataTypes.js` に `PON_TYPES` と data 形状を追加 → `PonDataContext.jsx` の `initialState` にキーと `executionStatus` を追加 → 出力は `createPonOutput` で包んで `updatePonData` → 上流は `validatePonOutput` で検証し、未生成/エラー時は PrimeReact `Message` で案内して生成しない → `App.jsx` にタブ追加 → Auto 実行に含めるなら `ponOrchestrator.js` の `PON_EXECUTION_ORDER` と AutoPonExecutor の trigger も更新。
